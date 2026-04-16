@@ -1,92 +1,106 @@
 # Railway Deployment Guide
 
-Railway runs each cron schedule as a separate **Service**.  Three services
-share one repository but use different start commands and environment variables.
+The bot runs as a **single always-on Railway service** using an internal
+APScheduler.  One service, one volume, no cron expressions to maintain.
 
 ## One-time setup
 
 ### 1. Push your repo to GitHub
 
 ```bash
-git init && git add . && git commit -m "init"
-git remote add origin https://github.com/YOU/memecoin-bot.git
-git push -u origin main
+git add . && git commit -m "your message"
+git push origin main
 ```
 
-### 2. Create a Railway project
+### 2. Create / configure the Railway service
 
-- Go to [railway.app](https://railway.app) → **New Project** → **Empty Project**.
-- Add a **Volume** named `scanner-data` — this persists the SQLite database
-  across restarts.  Mount path: `/app/data`.
+You only need **one service**.  If you already have a service with the volume
+attached, skip to **Updating an existing service** below.
 
-### 3. Create the three cron services
+**New service:**
 
-Repeat the steps below **three times**, once per schedule.
-
-**Steps for each service:**
-
-1. In your Railway project → **+ New** → **GitHub Repo** → select your repo.
-2. Go to the service **Settings** tab:
-   - **Start Command**: see table below
-   - **Cron Schedule**: see table below
+1. [railway.app](https://railway.app) → your project → **+ New** →
+   **GitHub Repo** → select this repo.
+2. **Settings** tab:
+   - **Start Command**: `python scheduler.py`
    - **Root Directory**: `/` (default)
-3. Go to the **Variables** tab and add:
+   - Remove any **Cron Schedule** field — the service runs continuously.
+3. **Variables** tab — add:
 
 | Variable | Value |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | your bot token |
 | `TELEGRAM_CHAT_ID` | your chat ID |
 | `DB_PATH` | `/app/data/scanner.db` |
-| `BIRDEYE_API_KEY` | *(optional)* |
-| `ETHERSCAN_API_KEY` | *(optional)* |
+| `BIRDEYE_API_KEY` | *(optional — enables Solana smart-money)* |
+| `ETHERSCAN_API_KEY` | *(optional — enables EVM smart-money)* |
 
-4. Under **Mounts**, attach the `scanner-data` volume at `/app/data`.
+4. **Mounts** tab → attach your volume at `/app/data`.
 
-### Cron schedules
+### 3. Verify the deploy
 
-All times are **UTC**.  EST = UTC−5 (shifts to UTC−4 during EDT / summer).
-
-| Run | Local (ET) | UTC cron | Start command |
-|---|---|---|---|
-| Morning | 9:00 AM ET | `0 14 * * *` | `python scanner.py` |
-| Afternoon | 2:00 PM ET | `0 19 * * *` | `python scanner.py` |
-| Evening | 8:00 PM ET | `0 1 * * *`* | `python scanner.py` |
-
-\* 8 PM ET = 01:00 UTC next calendar day, so `0 1 * * *` fires at 1 AM UTC daily,
-which is 8 PM ET (9 PM EDT in summer).  Adjust to `0 0 * * *` during EDT if you
-want strict 8 PM EDT.
-
-**Evening service** gets one extra environment variable:
-
-| Variable | Value |
-|---|---|
-| `SUMMARY_MODE` | `1` |
-
-This tells the 8 PM run to send a daily digest even when no fresh alerts fired.
-
-## Verifying deploys
-
-Each service execution appears under **Deployments** in the Railway dashboard.
-Click a deployment to see logs.  A successful run ends with:
+Watch **Deployments → Logs**.  A healthy startup looks like:
 
 ```
-=== Scan complete | alerts_sent=N ===
+=== Memecoin scheduler starting (tz=America/New_York) ===
+Scheduled: Morning scan (9:00 AM ET)      next=2026-04-16 09:00:00-04:00
+Scheduled: Afternoon scan (2:00 PM ET)    next=2026-04-16 14:00:00-04:00
+Scheduled: Evening summary scan (8:00 PM ET) next=2026-04-16 20:00:00-04:00
+Sending startup notification: 🤖 Scheduler online — next scan at 09:00 AM ET, Apr 16
+Scheduler running — waiting for next trigger. Ctrl+C to stop.
 ```
 
-## Shared volume — important
+You should also receive the "Scheduler online" Telegram message within
+~30 seconds of the deploy completing.
 
-All three services must mount **the same volume** at `/app/data`.  This ensures:
+## Updating an existing service
 
-- The SQLite database is not recreated fresh each run.
-- The 24-hour deduplication window works correctly across all three daily runs.
-- The evening summary can query alerts from the morning and afternoon runs.
+If you already have a service (e.g. "morning-scan") with the volume attached:
 
-If services write to different volumes (or no volume), the database resets on
-each container start and duplicate alerts will be sent.
+1. **Settings → Start Command** → change to `python scheduler.py`
+2. **Settings → Cron Schedule** → clear / delete the cron expression
+3. Rename the service to `scanner` (Settings → Service Name) to reflect its
+   new always-on role
+4. Redeploy — Railway will pick up the new start command automatically on the
+   next `git push`, or trigger manually via **Redeploy**.
 
-## DST note
+## Schedule summary
 
-Railway cron does not automatically adjust for daylight saving time.
-EST is UTC−5; EDT is UTC−4.  If you want alerts at exactly 9 AM / 2 PM / 8 PM
-local time year-round, you will need to update the cron expressions when clocks
-change (second Sunday in March → +1 h; first Sunday in November → −1 h).
+All times are **America/New_York** — APScheduler handles DST automatically,
+so no UTC offset arithmetic is needed.
+
+| Time (ET) | Mode | What it sends |
+|---|---|---|
+| 9:00 AM | Standard | Alerts if any coins crossed threshold |
+| 2:00 PM | Standard | Alerts if any coins crossed threshold |
+| 8:00 PM | Summary | Alerts OR evening digest — always sends something |
+
+## Volume — important
+
+Keep the volume mounted at `/app/data`.  It stores `scanner.db` which holds:
+
+- The 24-hour deduplication window (prevents re-alerting the same token)
+- Alert history used to build the 8 PM evening summary
+- Scan records for debugging
+
+**Do not detach or delete the volume** — you will lose deduplication state
+and the evening summary will show 0 historical alerts.
+
+## Local testing
+
+```bash
+# One-off dry-run (no Telegram, no DB writes)
+python scanner.py --dry-run
+
+# One-off real run
+python scanner.py
+
+# Start the scheduler locally (Ctrl+C to stop)
+python scheduler.py
+```
+
+## Redeployment
+
+Every `git push origin main` triggers a Railway redeploy.  Railway sends
+SIGTERM to the running scheduler; `scheduler.py` catches it and exits cleanly
+before the new container starts.

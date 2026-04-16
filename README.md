@@ -1,13 +1,22 @@
 # Memecoin Scanner Bot
 
 A Telegram bot that scans Solana, Ethereum, and Base for early memecoin
-opportunities.  Runs 3× daily via Railway cron, scores coins across three
-independent strategies, and sends alerts only when signals cross a threshold.
+opportunities.  Runs 3× daily via an internal APScheduler (9 AM, 2 PM, 8 PM ET),
+scores coins across three independent strategies, and sends alerts only when
+signals cross a threshold.
 
 ## Architecture
 
 ```
                 ┌─────────────────────────────────────────┐
+                │             scheduler.py                 │
+                │  BlockingScheduler (America/New_York)    │
+                │    09:00  run_scan(summary=False)        │
+                │    14:00  run_scan(summary=False)        │
+                │    20:00  run_scan(summary=True)         │
+                └──────────────┬──────────────────────────┘
+                               │ calls
+                ┌──────────────▼──────────────────────────┐
                 │              scanner.py                  │
                 │  gather_candidates()                     │
                 │    ├─ DexScreener boosted lists          │
@@ -75,9 +84,21 @@ python scanner.py --dry-run
 # Dry-run in evening-summary mode
 python scanner.py --dry-run --summary
 
-# Real run (writes DB, sends Telegram)
+# Real one-off run (writes DB, sends Telegram)
 python scanner.py
+
+# Start the scheduler (runs until Ctrl+C; use this for production)
+python scheduler.py
 ```
+
+## Entrypoints
+
+| Command | Purpose |
+|---|---|
+| `python scheduler.py` | **Production** — always-on, fires scans at 9 AM / 2 PM / 8 PM ET |
+| `python scanner.py` | **Manual / testing** — one-off scan and exit |
+| `python scanner.py --dry-run` | Local testing, no Telegram / no DB writes |
+| `python scanner.py --summary` | Force an evening-summary run |
 
 ## Strategies
 
@@ -127,7 +148,8 @@ All thresholds live in `config.py`.  Key levers:
 
 ```
 memecoin-bot/
-├── scanner.py          main entry point
+├── scheduler.py        production entrypoint — always-on APScheduler
+├── scanner.py          one-off scan entrypoint (CLI / testing)
 ├── scorer.py           three-strategy composite scoring
 ├── notifier.py         Telegram MarkdownV2 formatting + dispatch
 ├── storage.py          SQLite deduplication + alert history
@@ -137,7 +159,7 @@ memecoin-bot/
 │   ├── geckoterminal.py discovery-only (trending + new pools)
 │   └── smart_wallets.py Birdeye + Etherscan wallet tracking
 ├── requirements.txt
-├── railway.json        Nixpacks + NEVER restart policy
+├── railway.json        Nixpacks build config
 ├── .env.example
-└── DEPLOY.md           Railway 3-cron setup guide
+└── DEPLOY.md           Railway single-service setup guide
 ```
